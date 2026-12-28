@@ -1,0 +1,185 @@
+# Sentinel local stack: Postgres, Redis, the Go API, two region workers, the
+# controlled demo target and the web UI behind nginx.
+#
+#   cp .env.example .env      # optional; every value below has a demo default
+#   docker compose up --build
+#   open http://localhost:8080   (demo users are listed on the sign-in page)
+#
+# APP_ENV=demo with DEMO_MODE=true. The target allowlist (target:8090) is the
+# only private address checks may reach; the API refuses that setting when
+# APP_ENV=production.
+
+x-backend-env: &backend-env
+  APP_ENV: ${APP_ENV:-demo}
+  DEMO_MODE: ${DEMO_MODE:-true}
+  DATABASE_URL: postgres://sentinel:${POSTGRES_PASSWORD:-sentinel_compose_pw}@postgres:5432/sentinel?sslmode=disable
+  REDIS_URL: redis://redis:6379/0
+  SECRETS_KEY: ${SECRETS_KEY:-c2VudGluZWwtZGV2ZWxvcG1lbnQta2V5LTMyLWJ5dGU=}
+  PUBLIC_URL: ${PUBLIC_URL:-http://localhost:8080}
+  ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost:8080,http://127.0.0.1:8080}
+  REGIONS: syd,sin
+  DEV_TARGET_ALLOWLIST: target:8090
+  MONITOR_MIN_INTERVAL_SECONDS: ${MONITOR_MIN_INTERVAL_SECONDS:-10}
+  TARGET_CONTROL_URL: http://target:8090
+  TARGET_CONTROL_TOKEN: ${TARGET_CONTROL_TOKEN:-compose-target-token}
+  METRICS_TOKEN: ${METRICS_TOKEN:-compose-metrics-token}
+  NOTIFY_LIVE_DELIVERY: ${NOTIFY_LIVE_DELIVERY:-false}
+  SMTP_ADDR: ${SMTP_ADDR:-}
+  SMTP_FROM: ${SMTP_FROM:-sentinel@localhost}
+  LOG_LEVEL: ${LOG_LEVEL:-info}
+  TZ: UTC
+
+services:
+  postgres:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_USER: sentinel
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-sentinel_compose_pw}
+      POSTGRES_DB: sentinel
+      TZ: UTC
+    volumes:
+      - pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sentinel -d sentinel"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:7.4-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  target:
+    build: ./backend
+    image: sentinel-backend:local
+    entrypoint: ["/usr/local/bin/target"]
+    environment:
+      TARGET_ADDR: 0.0.0.0:8090
+      TARGET_CONTROL_TOKEN: ${TARGET_CONTROL_TOKEN:-compose-target-token}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/sentinelctl", "probe", "http://127.0.0.1:8090/checkout-api/health"]
+      interval: 5s
+      timeout: 4s
+      retries: 10
+
+  # One-shot: apply migrations, then create the demo workspace if it is missing.
+  migrate:
+    build: ./backend
+    image: sentinel-backend:local
+    entrypoint: ["/usr/local/bin/sentinelctl", "migrate"]
+    environment: *backend-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  seed:
+    build: ./backend
+    image: sentinel-backend:local
+    entrypoint: ["/usr/local/bin/sentinelctl", "seed", "--if-empty"]
+    environment:
+      <<: *backend-env
+      SEED_TARGET_BASE_URL: http://target:8090
+      SEED_INTERVAL_SECONDS: ${SEED_INTERVAL_SECONDS:-10}
+      SEED_PASSWORD: ${SEED_PASSWORD:-sentinel-demo}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    restart: "no"
+
+  api:
+    build: ./backend
+    image: sentinel-backend:local
+    entrypoint: ["/usr/local/bin/api"]
+    environment:
+      <<: *backend-env
+      HTTP_ADDR: 0.0.0.0:8080
+      INTERNAL_ADDR: 0.0.0.0:9090
+      TRUST_PROXY_HEADERS: "true"
+    depends_on:
+      seed:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      target:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/sentinelctl", "probe", "http://127.0.0.1:8080/readyz"]
+      interval: 5s
+      timeout: 4s
+      retries: 20
+    restart: unless-stopped
+
+  # Two workers, one per region label. Both run the scheduler (claims are
+  # atomic in Postgres, so concurrent schedulers never double-schedule); only
+  # the Sydney worker runs the notifier and retention jobs.
+  worker-syd:
+    build: ./backend
+    image: sentinel-backend:local
+    entrypoint: ["/usr/local/bin/worker"]
+    environment:
+      <<: *backend-env
+      WORKER_ID: compose-worker
+      WORKER_REGION: syd
+      INTERNAL_ADDR: 0.0.0.0:9090
+      SCHEDULER_ENABLED: "true"
+      NOTIFIER_ENABLED: "true"
+      RETENTION_ENABLED: "true"
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/sentinelctl", "probe", "http://127.0.0.1:9090/healthz"]
+      interval: 5s
+      timeout: 4s
+      retries: 20
+    restart: unless-stopped
+
+  worker-sin:
+    build: ./backend
+    image: sentinel-backend:local
+    entrypoint: ["/usr/local/bin/worker"]
+    environment:
+      <<: *backend-env
+      WORKER_ID: compose-worker
+      WORKER_REGION: sin
+      INTERNAL_ADDR: 0.0.0.0:9090
+      SCHEDULER_ENABLED: "true"
+      NOTIFIER_ENABLED: "false"
+      RETENTION_ENABLED: "false"
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/sentinelctl", "probe", "http://127.0.0.1:9090/healthz"]
+      interval: 5s
+      timeout: 4s
+      retries: 20
+    restart: unless-stopped
+
+  web:
+    build: ./web
+    image: sentinel-web:local
+    ports:
+      - "${WEB_PORT:-8080}:8080"
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
+      interval: 5s
+      timeout: 4s
+      retries: 10
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  redisdata:
