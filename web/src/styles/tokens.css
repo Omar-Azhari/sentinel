@@ -1,0 +1,117 @@
+/*
+ * Sentinel design tokens. Semantic names only: components never use raw
+ * colours. See docs/design.md for the visual concept and contrast checks.
+ */
+:root {
+  color-scheme: dark;
+
+  /* Surfaces */
+  --canvas: #0e0f10;
+  --surface-1: #151618;
+  --surface-2: #1b1c1f;
+  --surface-3: #232529;
+  --surface-hover: #1f2124;
+  --surface-selected: #262a22;
+  --border: #2a2c31;
+  --border-strong: #3a3d43;
+
+  /* Text */
+  --text: #ece8df;
+  --text-muted: #a39f96;
+  --text-faint: #8b867e;
+  --text-on-accent: #0e0f10;
+
+  /* Accent: used for primary actions, focus and the live marker only */
+  --accent: #c8f031;
+  --accent-hover: #d6f65c;
+  --accent-subtle: #2a3112;
+
+  /* Status */
+  --positive: #5ccb8a;
+  --positive-subtle: #15291e;
+  --warning: #f2b443;
+  --warning-subtle: #2e2412;
+  --destructive: #f26a5e;
+  --destructive-subtle: #331816;
+  --info: #86aee0;
+  --info-subtle: #17212e;
+  --neutral: #a39f96;
+  --neutral-subtle: #232529;
+
+  /* Chart (validated with the dataviz palette validator, dark surface #151618) */
+  --series-1: #338ced;
+  --series-2: #e76624;
+  --series-3: #00a888;
+  --series-4: #d28e05;
+  --series-5: #e24d8b;
+  --chart-line: var(--series-1);
+  --chart-context: #8b867e;
+  --chart-grid: #232529;
+  --chart-band: rgba(242, 106, 94, 0.14);
+  --chart-band-edge: rgba(242, 106, 94, 0.5);
+
+  /* Type */
+  --font-sans: 'IBM Plex Sans', system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --font-mono: 'IBM Plex Mono', ui-monospace, 'Cascadia Mono', Consolas, monospace;
+  --text-xs: 12px;
+  --text-sm: 13px;
+  --text-md: 14px;
+  --text-lg: 16px;
+  --text-xl: 20px;
+  --text-2xl: 24px;
+  --leading: 1.45;
+
+  /* Space (4px grid) */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --space-10: 40px;
+
+  /* Shape */
+  --radius-sm: 3px;
+  --radius: 5px;
+  --radius-lg: 8px;
+  --sidebar-width: 224px;
+  --header-height: 52px;
+  --focus-ring: 0 0 0 2px var(--canvas), 0 0 0 4px var(--accent);
+
+  --shadow-pop: 0 8px 24px rgba(0, 0, 0, 0.45), 0 0 0 1px var(--border-strong);
+  --duration: 120ms;
+}
+
+/* Public status page: a calm light theme for customers. */
+.theme-public {
+  color-scheme: light;
+  --canvas: #fbfaf7;
+  --surface-1: #ffffff;
+  --surface-2: #f4f2ed;
+  --surface-3: #ebe8e1;
+  --surface-hover: #f4f2ed;
+  --border: #e2ded5;
+  --border-strong: #c9c4b8;
+  --text: #1b1c1f;
+  --text-muted: #55534e;
+  --text-faint: #6a6760;
+  --accent: #3d5a00;
+  --positive: #1d7a46;
+  --positive-subtle: #e3f2e9;
+  --warning: #8a5a00;
+  --warning-subtle: #f8ecd3;
+  --destructive: #b3261e;
+  --destructive-subtle: #f9e3e0;
+  --info: #2c5a8f;
+  --info-subtle: #e3ecf6;
+  --neutral: #6a6760;
+  --neutral-subtle: #ebe8e1;
+  --focus-ring: 0 0 0 2px var(--canvas), 0 0 0 4px #2c5a8f;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --duration: 0ms;
+  }
+}
