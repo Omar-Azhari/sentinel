@@ -1,0 +1,13 @@
+# local runtime
+.local/
+*.exe
+.env
+.env.*
+!.env.example
+node_modules/
+web/dist/
+web/test-results/
+web/playwright-report/
+coverage/
+*.log
+.DS_Store

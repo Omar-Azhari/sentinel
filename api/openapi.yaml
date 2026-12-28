@@ -1,0 +1,1491 @@
+openapi: 3.1.0
+info:
+  title: Sentinel API
+  version: 1.0.0
+  description: |
+    HTTP API for Sentinel, an observability and incident-management service.
+
+    Authentication uses an HttpOnly session cookie (`sentinel_session`) set by
+    `POST /api/auth/login`. Every unsafe request (POST, PATCH, DELETE) must send
+    the session's CSRF token in `X-CSRF-Token` and come from an allowed Origin.
+
+    Workspace routes live under `/api/w/{ws}`. A user who is not a member of
+    the workspace receives 404, never 403, so workspace slugs cannot be probed.
+    Roles: `viewer` (read), `engineer` (operate monitors and incidents),
+    `owner` (delete monitors, alerting, members, publish status pages).
+
+    Errors always have the shape `{"error": {"code", "message", "fields"?, "request_id"}}`.
+    All timestamps are RFC 3339 in UTC.
+servers:
+  - url: http://localhost:8180
+    description: Local development API
+security:
+  - session: []
+tags:
+  - name: auth
+  - name: workspace
+  - name: monitors
+  - name: incidents
+  - name: status
+  - name: alerting
+  - name: system
+  - name: demo
+  - name: public
+
+paths:
+  /healthz:
+    get:
+      tags: [system]
+      security: []
+      summary: Liveness
+      responses:
+        "200": { description: Process is running }
+  /readyz:
+    get:
+      tags: [system]
+      security: []
+      summary: Readiness (Postgres and Redis reachable)
+      responses:
+        "200": { description: Ready, content: { application/json: { schema: { $ref: "#/components/schemas/Readiness" } } } }
+        "503": { description: Not ready, content: { application/json: { schema: { $ref: "#/components/schemas/Readiness" } } } }
+
+  /api/auth/login:
+    post:
+      tags: [auth]
+      security: []
+      summary: Sign in and receive a session cookie
+      description: Rate limited per client IP (10/min) and per email (5/min).
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/LoginRequest" } } }
+      responses:
+        "200": { description: Signed in, content: { application/json: { schema: { $ref: "#/components/schemas/Session" } } } }
+        "401": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/Error" }
+  /api/auth/logout:
+    post:
+      tags: [auth]
+      summary: End the current session
+      responses:
+        "204": { description: Signed out }
+  /api/auth/session:
+    get:
+      tags: [auth]
+      summary: Current session, user and workspace memberships
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/Session" } } } }
+        "401": { $ref: "#/components/responses/Error" }
+
+  /api/public/status/{slug}:
+    get:
+      tags: [public]
+      security: []
+      summary: Published public status page
+      description: |
+        Unauthenticated. Contains only published configuration and published
+        updates. Never includes monitor names, URLs, error details, internal
+        incident ids or notes. Rate limited per IP (120/min). Cacheable for 15s.
+      parameters:
+        - { name: slug, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/PublicPage" } } } }
+        "404": { $ref: "#/components/responses/Error" }
+
+  /api/public/config:
+    get:
+      tags: [public]
+      security: []
+      summary: Deployment facts for the sign-in page
+      description: Demo accounts (email, name, role, workspace; never passwords) are listed only when DEMO_MODE is on, which production refuses.
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [environment, demo_mode, demo_accounts]
+                properties:
+                  environment: { type: string }
+                  demo_mode: { type: boolean }
+                  demo_accounts:
+                    type: array
+                    items:
+                      type: object
+                      required: [email, name, role, workspace]
+                      properties:
+                        email: { type: string }
+                        name: { type: string }
+                        role: { $ref: "#/components/schemas/Role" }
+                        workspace: { type: string }
+
+  /api/w/{ws}:
+    parameters: [{ $ref: "#/components/parameters/ws" }]
+    get:
+      tags: [workspace]
+      summary: Workspace, caller role and limits
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/WorkspaceInfo" } } } }
+  /api/w/{ws}/settings:
+    parameters: [{ $ref: "#/components/parameters/ws" }]
+    patch:
+      tags: [workspace]
+      summary: Update name or display time zone (owner)
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                name: { type: string }
+                display_timezone: { type: string, description: IANA zone, e.g. Australia/Sydney }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/WorkspaceInfo" } } } }
+        "422": { $ref: "#/components/responses/Error" }
+  /api/w/{ws}/members:
+    parameters: [{ $ref: "#/components/parameters/ws" }]
+    get:
+      tags: [workspace]
+      summary: Members
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/MemberList" } } } }
+  /api/w/{ws}/members/{uid}:
+    parameters: [{ $ref: "#/components/parameters/ws" }, { name: uid, in: path, required: true, schema: { type: string, format: uuid } }]
+    patch:
+      tags: [workspace]
+      summary: Change a member's role (owner). The last owner cannot be demoted.
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [role], properties: { role: { $ref: "#/components/schemas/Role" } } } } }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/MemberList" } } } }
+        "409": { $ref: "#/components/responses/Error" }
+  /api/w/{ws}/audit-log:
+    parameters: [{ $ref: "#/components/parameters/ws" }, { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 500 } }]
+    get:
+      tags: [workspace]
+      summary: Audit log (owner)
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { type: object, required: [items], properties: { items: { type: array, items: { $ref: "#/components/schemas/AuditEntry" } } } } } } }
+  /api/w/{ws}/system:
+    parameters: [{ $ref: "#/components/parameters/ws" }]
+    get:
+      tags: [system]
+      summary: Queue depth, workers, run counts and dead-lettered runs (engineer)
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/SystemStatus" } } } }
+
+  /api/w/{ws}/overview:
+    parameters: [{ $ref: "#/components/parameters/ws" }, { $ref: "#/components/parameters/window" }]
+    get:
+      tags: [workspace]
+      summary: Dashboard aggregates
+      description: Sections that fail are named in `errors`; the rest of the payload is still valid.
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/Overview" } } } }
+  /api/w/{ws}/events:
+    parameters:
+      - { $ref: "#/components/parameters/ws" }
+      - { name: after, in: query, schema: { type: integer }, description: Return events with id greater than this, oldest first }
+      - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200 } }
+    get:
+      tags: [workspace]
+      summary: Activity events (polling fallback for the stream)
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { type: object, required: [items], properties: { items: { type: array, items: { $ref: "#/components/schemas/WorkspaceEvent" } } } } } } }
+  /api/w/{ws}/stream:
+    parameters: [{ $ref: "#/components/parameters/ws" }]
+    get:
+      tags: [workspace]
+      summary: Server-Sent Events stream
+      description: |
+        `text/event-stream`. Persisted events carry `id:`; send `Last-Event-ID`
+        on reconnect to replay up to 200 missed events. Named events: `ready`,
+        `resync` (refetch everything), `session_expired`. Unnamed events are
+        WorkspaceEvent JSON. Keepalive comments every 15s; `retry: 3000`.
+      responses:
+        "200": { description: Event stream, content: { text/event-stream: { schema: { type: string } } } }
+  /api/w/{ws}/services:
+    parameters: [{ $ref: "#/components/parameters/ws" }]
+    get:
+      tags: [workspace]
+      summary: Services
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { type: object, required: [items], properties: { items: { type: array, items: { $ref: "#/components/schemas/Service" } } } } } } }
+
+  /api/w/{ws}/monitors:
+    parameters: [{ $ref: "#/components/parameters/ws" }]
+    get:
+      tags: [monitors]
+      summary: List monitors with 24h aggregates and sparkline
+      parameters:
+        - { name: q, in: query, schema: { type: string, maxLength: 100 } }
+        - { name: status, in: query, schema: { type: string, enum: [up, degraded, down, unknown, paused] } }
+        - { name: service, in: query, schema: { type: string, format: uuid } }
+        - { name: sort, in: query, schema: { type: string, enum: [name, status, p95, uptime, last_check, interval] } }
+        - { name: dir, in: query, schema: { type: string, enum: [asc, desc] } }
+        - { $ref: "#/components/parameters/page" }
+        - { $ref: "#/components/parameters/page_size" }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/MonitorPage" } } } }
+    post:
+      tags: [monitors]
+      summary: Create a monitor (engineer)
+      description: The target URL is validated against the egress policy (HTTP/HTTPS only, no credentials, no private, loopback, link-local or metadata addresses, including after DNS resolution).
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/MonitorInput" } } }
+      responses:
+        "201": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/MonitorDetail" } } } }
+        "422": { $ref: "#/components/responses/Error" }
+  /api/w/{ws}/monitors/bulk:
+    parameters: [{ $ref: "#/components/parameters/ws" }]
+    post:
+      tags: [monitors]
+      summary: Pause or resume up to 100 monitors (engineer)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [ids, action]
+              properties:
+                ids: { type: array, items: { type: string, format: uuid }, maxItems: 100 }
+                action: { type: string, enum: [pause, resume] }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { type: object, required: [updated], properties: { updated: { type: integer } } } } } }
+  /api/w/{ws}/monitors/validate-target:
+    parameters: [{ $ref: "#/components/parameters/ws" }]
+    post:
+      tags: [monitors]
+      summary: Check a URL against the egress policy without creating anything (engineer)
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [url], properties: { url: { type: string } } } } }
+      responses:
+        "200":
+          description: Result
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok]
+                properties:
+                  ok: { type: boolean }
+                  message: { type: string }
+                  note: { type: string }
+  /api/w/{ws}/monitors/{id}:
+    parameters: [{ $ref: "#/components/parameters/ws" }, { $ref: "#/components/parameters/id" }]
+    get:
+      tags: [monitors]
+      summary: Monitor with current state per region
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/MonitorDetail" } } } }
+        "404": { $ref: "#/components/responses/Error" }
+    patch:
+      tags: [monitors]
+      summary: Update a monitor (engineer); omitted fields are unchanged
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/MonitorInput" } } }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/MonitorDetail" } } } }
+        "422": { $ref: "#/components/responses/Error" }
+    delete:
+      tags: [monitors]
+      summary: Delete a monitor (owner); resolves its open incident
+      responses:
+        "204": { description: Deleted }
+  /api/w/{ws}/monitors/{id}/run:
+    parameters: [{ $ref: "#/components/parameters/ws" }, { $ref: "#/components/parameters/id" }]
+    post:
+      tags: [monitors]
+      summary: Run a manual check now (engineer)
+      description: Idempotent while a manual run is active; rate limited to 1 per 10s per monitor. Manual checks are shown but never change state, uptime or incidents.
+      responses:
+        "202": { description: Accepted, content: { application/json: { schema: { $ref: "#/components/schemas/Run" } } } }
+        "429": { $ref: "#/components/responses/Error" }
+  /api/w/{ws}/monitors/{id}/checks:
+    parameters:
+      - { $ref: "#/components/parameters/ws" }
+      - { $ref: "#/components/parameters/id" }
+      - { name: outcome, in: query, schema: { type: string, enum: [up, degraded, down] } }
+      - { name: region, in: query, schema: { type: string } }
+      - { name: trigger, in: query, schema: { type: string, enum: [schedule, manual, seed] } }
+      - { name: before, in: query, schema: { type: string, format: date-time }, description: Keyset cursor (next_before) }
+      - { name: from, in: query, schema: { type: string, format: date-time } }
+      - { name: to, in: query, schema: { type: string, format: date-time } }
+      - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200 } }
+    get:
+      tags: [monitors]
+      summary: Check results, newest first
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next_before]
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/CheckResult" } }
+                  next_before: { type: [string, "null"], format: date-time }
+  /api/w/{ws}/monitors/{id}/stats:
+    parameters: [{ $ref: "#/components/parameters/ws" }, { $ref: "#/components/parameters/id" }, { $ref: "#/components/parameters/window" }]
+    get:
+      tags: [monitors]
+      summary: Window aggregates, series, incident bands, regions and previous window
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/MonitorStats" } } } }
+  /api/w/{ws}/runs/{run}:
+    parameters: [{ $ref: "#/components/parameters/ws" }, { name: run, in: path, required: true, schema: { type: string, format: uuid } }]
+    get:
+      tags: [monitors]
+      summary: A run and its result (used to follow a manual check)
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [run, result]
+                properties:
+                  run: { $ref: "#/components/schemas/Run" }
+                  result: { oneOf: [{ $ref: "#/components/schemas/CheckResult" }, { type: "null" }] }
+
+  /api/w/{ws}/incidents:
+    parameters:
+      - { $ref: "#/components/parameters/ws" }
+      - { name: status, in: query, schema: { type: string, enum: [active, resolved, all] } }
+      - { name: severity, in: query, schema: { $ref: "#/components/schemas/Severity" } }
+      - { name: service, in: query, schema: { type: string, format: uuid } }
+      - { name: monitor, in: query, schema: { type: string, format: uuid } }
+      - { $ref: "#/components/parameters/page" }
+      - { $ref: "#/components/parameters/page_size" }
+    get:
+      tags: [incidents]
+      summary: Incident queue (unacknowledged first, then severity, then newest)
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/IncidentPage" } } } }
+  /api/w/{ws}/incidents/{id}:
+    parameters: [{ $ref: "#/components/parameters/ws" }, { $ref: "#/components/parameters/id" }]
+    get:
+      tags: [incidents]
+      summary: Incident with timeline, evidence checks and notifications
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/IncidentDetail" } } } }
+  /api/w/{ws}/incidents/{id}/summary:
+    parameters: [{ $ref: "#/components/parameters/ws" }, { $ref: "#/components/parameters/id" }]
+    get:
+      tags: [incidents]
+      summary: Rule-based incident summary that cites the checks and events it used
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/IncidentSummary" } } } }
+  /api/w/{ws}/incidents/{id}/acknowledge:
+    parameters: [{ $ref: "#/components/parameters/ws" }, { $ref: "#/components/parameters/id" }]
+    post:
+      tags: [incidents]
+      summary: Acknowledge (engineer); idempotent; assigns the caller if unassigned
+      responses:
+        "200": { $ref: "#/components/responses/IncidentAction" }
+        "409": { $ref: "#/components/responses/Error" }
+  /api/w/{ws}/incidents/{id}/assign:
+    parameters: [{ $ref: "#/components/parameters/ws" }, { $ref: "#/components/parameters/id" }]
+    post:
+      tags: [incidents]
+      summary: Assign to an engineer or owner, or unassign with null (engineer)
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [user_id], properties: { user_id: { type: [string, "null"], format: uuid } } } } }
+      responses:
+        "200": { $ref: "#/components/responses/IncidentAction" }
+  /api/w/{ws}/incidents/{id}/notes:
+    parameters: [{ $ref: "#/components/parameters/ws" }, { $ref: "#/components/parameters/id" }]
+    post:
+      tags: [incidents]
+      summary: Add a private note (engineer); never shown publicly
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [body], properties: { body: { type: string, maxLength: 4000 } } } } }
+      responses:
+        "200": { $ref: "#/components/responses/IncidentAction" }
+  /api/w/{ws}/incidents/{id}/severity:
+    parameters: [{ $ref: "#/components/parameters/ws" }, { $ref: "#/components/parameters/id" }]
+    post:
+      tags: [incidents]
+      summary: Change severity (engineer)
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [severity], properties: { severity: { $ref: "#/components/schemas/Severity" } } } } }
+      responses:
+        "200": { $ref: "#/components/responses/IncidentAction" }
+  /api/w/{ws}/incidents/{id}/resolve:
+    parameters: [{ $ref: "#/components/parameters/ws" }, { $ref: "#/components/parameters/id" }]
+    post:
+      tags: [incidents]
+      summary: Resolve manually (engineer)
+      description: |
+        If the monitor is still failing, its failure counters restart and a new
+        incident opens only after `failure_threshold` new consecutive failures
+        (`result.during_ongoing_failure` is true). See docs/adr/0003.
+      requestBody:
+        content: { application/json: { schema: { type: object, properties: { note: { type: string, maxLength: 4000 } } } } }
+      responses:
+        "200": { $ref: "#/components/responses/IncidentAction" }
+        "409": { $ref: "#/components/responses/Error" }
+  /api/w/{ws}/notifications:
+    parameters:
+      - { $ref: "#/components/parameters/ws" }
+      - { name: status, in: query, schema: { type: string, enum: [pending, sent, failed, suppressed, dead] } }
+      - { name: incident, in: query, schema: { type: string, format: uuid } }
+      - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200 } }
+    get:
+      tags: [alerting]
+      summary: Notification outbox
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { type: object, required: [items], properties: { items: { type: array, items: { $ref: "#/components/schemas/Notification" } } } } } } }
+
+  /api/w/{ws}/status-pages:
+    parameters: [{ $ref: "#/components/parameters/ws" }]
+    get:
+      tags: [status]
+      summary: Status pages
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { type: object, required: [items], properties: { items: { type: array, items: { $ref: "#/components/schemas/StatusPage" } } } } } } }
+  /api/w/{ws}/status-pages/{id}:
+    parameters: [{ $ref: "#/components/parameters/ws" }, { $ref: "#/components/parameters/id" }]
+    get:
+      tags: [status]
+      summary: Status page editor state (draft and published)
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/StatusPageDetail" } } } }
+    patch:
+      tags: [status]
+      summary: Edit the draft (engineer); nothing becomes public until published
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/StatusPageDraft" } } }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/StatusPageDetail" } } } }
+  /api/w/{ws}/status-pages/{id}/preview:
+    parameters: [{ $ref: "#/components/parameters/ws" }, { $ref: "#/components/parameters/id" }]
+    get:
+      tags: [status]
+      summary: The public payload as it would look after publishing the draft (drafts marked)
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/PublicPage" } } } }
+  /api/w/{ws}/status-pages/{id}/publish:
+    parameters: [{ $ref: "#/components/parameters/ws" }, { $ref: "#/components/parameters/id" }]
+    post:
+      tags: [status]
+      summary: Publish the draft configuration (owner, requires confirm=true)
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/Confirm" } } }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/StatusPageDetail" } } } }
+        "422": { $ref: "#/components/responses/Error" }
+  /api/w/{ws}/status-pages/{id}/incidents:
+    parameters: [{ $ref: "#/components/parameters/ws" }, { $ref: "#/components/parameters/id" }]
+    post:
+      tags: [status]
+      summary: Draft a public incident with its first update (engineer)
+      description: Rejected if the text mentions a monitored endpoint's host or URL.
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/StatusIncidentInput" } } }
+      responses:
+        "201": { $ref: "#/components/responses/Created" }
+        "422": { $ref: "#/components/responses/Error" }
+  /api/w/{ws}/status-incidents/{sid}/updates:
+    parameters: [{ $ref: "#/components/parameters/ws" }, { name: sid, in: path, required: true, schema: { type: string, format: uuid } }]
+    post:
+      tags: [status]
+      summary: Draft another public update (engineer)
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [status, body], properties: { status: { $ref: "#/components/schemas/PublicStatus" }, body: { type: string, maxLength: 2000 } } } } }
+      responses:
+        "201": { $ref: "#/components/responses/Created" }
+  /api/w/{ws}/status-updates/{uid}/publish:
+    parameters: [{ $ref: "#/components/parameters/ws" }, { name: uid, in: path, required: true, schema: { type: string, format: uuid } }]
+    post:
+      tags: [status]
+      summary: Publish a drafted update (engineer, requires confirm=true)
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/Confirm" } } }
+      responses:
+        "204": { description: Published }
+        "409": { $ref: "#/components/responses/Error" }
+  /api/w/{ws}/status-updates/{uid}:
+    parameters: [{ $ref: "#/components/parameters/ws" }, { name: uid, in: path, required: true, schema: { type: string, format: uuid } }]
+    delete:
+      tags: [status]
+      summary: Delete a draft update (engineer)
+      responses:
+        "204": { description: Deleted }
+
+  /api/w/{ws}/alert-rules:
+    parameters: [{ $ref: "#/components/parameters/ws" }]
+    get:
+      tags: [alerting]
+      summary: Alert rules and channels
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/Alerting" } } } }
+    post:
+      tags: [alerting]
+      summary: Create a rule (owner)
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/RuleInput" } } }
+      responses:
+        "201": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/AlertRule" } } } }
+  /api/w/{ws}/alert-rules/{id}:
+    parameters: [{ $ref: "#/components/parameters/ws" }, { $ref: "#/components/parameters/id" }]
+    patch:
+      tags: [alerting]
+      summary: Update a rule (owner)
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/RuleInput" } } }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/AlertRule" } } } }
+    delete:
+      tags: [alerting]
+      summary: Delete a rule (owner)
+      responses:
+        "204": { description: Deleted }
+  /api/w/{ws}/channels:
+    parameters: [{ $ref: "#/components/parameters/ws" }]
+    post:
+      tags: [alerting]
+      summary: Create a channel (owner); the address is stored encrypted and returned only as a masked hint
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/ChannelInput" } } }
+      responses:
+        "201": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/Channel" } } } }
+  /api/w/{ws}/channels/{id}:
+    parameters: [{ $ref: "#/components/parameters/ws" }, { $ref: "#/components/parameters/id" }]
+    patch:
+      tags: [alerting]
+      summary: Update a channel (owner)
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/ChannelInput" } } }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/Channel" } } } }
+    delete:
+      tags: [alerting]
+      summary: Delete a channel and its rules (owner)
+      responses:
+        "204": { description: Deleted }
+  /api/w/{ws}/channels/{id}/test:
+    parameters: [{ $ref: "#/components/parameters/ws" }, { $ref: "#/components/parameters/id" }]
+    post:
+      tags: [alerting]
+      summary: Queue a test notification (owner)
+      responses:
+        "202": { description: Queued, content: { application/json: { schema: { type: object, required: [notification_id], properties: { notification_id: { type: string } } } } } }
+
+  /api/w/{ws}/demo/target:
+    parameters: [{ $ref: "#/components/parameters/ws" }]
+    get:
+      tags: [demo]
+      summary: Demo target modes (only when DEMO_MODE=true; otherwise 404)
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/DemoTarget" } } } }
+    post:
+      tags: [demo]
+      summary: Set a demo service's behaviour (engineer, DEMO_MODE only)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [service, mode]
+              properties:
+                service: { type: string }
+                mode: { type: string, enum: [healthy, slow, failing, timeout, flapping] }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/DemoTarget" } } } }
+  /api/w/{ws}/demo/duplicate-jobs:
+    parameters: [{ $ref: "#/components/parameters/ws" }]
+    post:
+      tags: [demo]
+      summary: Re-send queue messages for recent completed runs to show duplicate handling (engineer, DEMO_MODE only)
+      responses:
+        "202":
+          description: Sent
+          content:
+            application/json:
+              schema: { type: object, required: [runs, messages_sent], properties: { runs: { type: integer }, messages_sent: { type: integer } } }
+
+components:
+  securitySchemes:
+    session:
+      type: apiKey
+      in: cookie
+      name: sentinel_session
+  parameters:
+    ws: { name: ws, in: path, required: true, schema: { type: string }, description: Workspace slug }
+    id: { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+    window: { name: window, in: query, schema: { type: string, enum: ["1h", "24h", "7d"], default: "24h" } }
+    page: { name: page, in: query, schema: { type: integer, minimum: 1, default: 1 } }
+    page_size: { name: page_size, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 25 } }
+  responses:
+    Error:
+      description: Error
+      content: { application/json: { schema: { $ref: "#/components/schemas/ErrorBody" } } }
+    Created:
+      description: Created
+      content: { application/json: { schema: { type: object, required: [id], properties: { id: { type: string, format: uuid } } } } }
+    IncidentAction:
+      description: Updated incident
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [incident, result]
+            properties:
+              incident: { $ref: "#/components/schemas/Incident" }
+              result: { oneOf: [{ $ref: "#/components/schemas/ResolveResult" }, { type: "null" }] }
+  schemas:
+    ErrorBody:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message, request_id]
+          properties:
+            code: { type: string, enum: [unauthenticated, invalid_credentials, csrf_failed, forbidden, not_found, validation_failed, conflict, payload_too_large, bad_request, rate_limited, unavailable, internal] }
+            message: { type: string }
+            fields: { type: object, additionalProperties: { type: string } }
+            request_id: { type: string }
+    Readiness:
+      type: object
+      required: [status, checks]
+      properties:
+        status: { type: string, enum: [ready, not_ready] }
+        checks: { type: object, additionalProperties: { type: string } }
+    Role: { type: string, enum: [owner, engineer, viewer] }
+    Severity: { type: string, enum: [sev1, sev2, sev3] }
+    MonitorStatus: { type: string, enum: [up, degraded, down, unknown, paused] }
+    PublicStatus: { type: string, enum: [investigating, identified, monitoring, resolved] }
+    Confirm: { type: object, required: [confirm], properties: { confirm: { type: boolean } } }
+    LoginRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email: { type: string }
+        password: { type: string }
+    User:
+      type: object
+      required: [id, email, name]
+      properties:
+        id: { type: string }
+        email: { type: string }
+        name: { type: string }
+        last_login_at: { type: [string, "null"], format: date-time }
+    Membership:
+      type: object
+      required: [workspace_id, workspace_slug, workspace_name, role]
+      properties:
+        workspace_id: { type: string }
+        workspace_slug: { type: string }
+        workspace_name: { type: string }
+        role: { $ref: "#/components/schemas/Role" }
+    Session:
+      type: object
+      required: [user, csrf_token, expires_at, memberships, demo_mode, environment]
+      properties:
+        user: { $ref: "#/components/schemas/User" }
+        csrf_token: { type: string }
+        expires_at: { type: string, format: date-time }
+        memberships: { type: array, items: { $ref: "#/components/schemas/Membership" } }
+        demo_mode: { type: boolean }
+        environment: { type: string }
+    Workspace:
+      type: object
+      required: [id, slug, name, display_timezone, created_at]
+      properties:
+        id: { type: string }
+        slug: { type: string }
+        name: { type: string }
+        display_timezone: { type: string }
+        created_at: { type: string, format: date-time }
+    WorkspaceInfo:
+      type: object
+      required: [workspace, role, regions, min_interval_seconds, max_monitors, raw_retention_days, demo_mode, live_notifications]
+      properties:
+        workspace: { $ref: "#/components/schemas/Workspace" }
+        role: { $ref: "#/components/schemas/Role" }
+        regions: { type: array, items: { type: string } }
+        min_interval_seconds: { type: integer }
+        max_monitors: { type: integer }
+        raw_retention_days: { type: integer }
+        demo_mode: { type: boolean }
+        live_notifications: { type: boolean }
+    Member:
+      type: object
+      required: [user_id, name, email, role, joined_at]
+      properties:
+        user_id: { type: string }
+        name: { type: string }
+        email: { type: string }
+        role: { $ref: "#/components/schemas/Role" }
+        joined_at: { type: string, format: date-time }
+    MemberList:
+      type: object
+      required: [items]
+      properties: { items: { type: array, items: { $ref: "#/components/schemas/Member" } } }
+    AuditEntry:
+      type: object
+      required: [id, action, at, details]
+      properties:
+        id: { type: integer }
+        actor_user_id: { type: [string, "null"] }
+        actor_name: { type: [string, "null"] }
+        action: { type: string }
+        target_type: { type: [string, "null"] }
+        target_id: { type: [string, "null"] }
+        at: { type: string, format: date-time }
+        ip: { type: [string, "null"] }
+        request_id: { type: [string, "null"] }
+        details: { type: object, additionalProperties: true }
+    Service:
+      type: object
+      required: [id, workspace_id, name, slug, description, tier, owner_user_id, slo_availability_target, slo_latency_threshold_ms, slo_latency_target, position]
+      properties:
+        id: { type: string }
+        workspace_id: { type: string }
+        name: { type: string }
+        slug: { type: string }
+        description: { type: string }
+        tier: { type: integer, minimum: 1, maximum: 3 }
+        owner_user_id: { type: [string, "null"] }
+        slo_availability_target: { type: number }
+        slo_latency_threshold_ms: { type: integer }
+        slo_latency_target: { type: number }
+        position: { type: integer }
+    Monitor:
+      type: object
+      required: [id, workspace_id, service_id, name, type, target_url, method, expected_status, interval_seconds, timeout_ms, degraded_threshold_ms, failure_threshold, recovery_threshold, regions, follow_redirects, config, enabled, paused_at, owner_user_id, next_run_at, created_at, updated_at, auth_header_name]
+      properties:
+        id: { type: string }
+        workspace_id: { type: string }
+        service_id: { type: [string, "null"] }
+        name: { type: string }
+        type: { type: string, enum: [http] }
+        target_url: { type: string }
+        method: { type: string, enum: [GET, HEAD] }
+        expected_status: { type: array, items: { type: integer } }
+        interval_seconds: { type: integer }
+        timeout_ms: { type: integer }
+        degraded_threshold_ms: { type: integer }
+        failure_threshold: { type: integer }
+        recovery_threshold: { type: integer }
+        regions: { type: array, items: { type: string } }
+        follow_redirects: { type: boolean }
+        config: { type: object, properties: { headers: { type: object, additionalProperties: { type: string } } } }
+        enabled: { type: boolean }
+        paused_at: { type: [string, "null"], format: date-time }
+        owner_user_id: { type: [string, "null"] }
+        next_run_at: { type: [string, "null"], format: date-time }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        auth_header_name: { type: [string, "null"], description: The secret header value is write-only and never returned }
+    MonitorInput:
+      type: object
+      additionalProperties: false
+      properties:
+        name: { type: string, maxLength: 120 }
+        service_id: { type: [string, "null"] }
+        target_url: { type: string, maxLength: 2048 }
+        method: { type: string, enum: [GET, HEAD] }
+        expected_status: { type: array, items: { type: integer } }
+        interval_seconds: { type: integer }
+        timeout_ms: { type: integer }
+        degraded_threshold_ms: { type: integer }
+        failure_threshold: { type: integer, minimum: 1, maximum: 20 }
+        recovery_threshold: { type: integer, minimum: 1, maximum: 20 }
+        regions: { type: array, items: { type: string } }
+        follow_redirects: { type: boolean }
+        headers: { type: object, additionalProperties: { type: string } }
+        enabled: { type: boolean }
+        owner_user_id: { type: [string, "null"] }
+        auth_header_name: { type: [string, "null"] }
+        auth_header_value: { type: [string, "null"], writeOnly: true }
+        clear_auth_header: { type: boolean }
+    SparkCell:
+      type: object
+      required: [start, p95_ms, checks, down, degraded]
+      properties:
+        start: { type: string, format: date-time }
+        p95_ms: { type: [number, "null"] }
+        checks: { type: integer }
+        down: { type: integer }
+        degraded: { type: integer }
+    MonitorListItem:
+      allOf:
+        - { $ref: "#/components/schemas/Monitor" }
+        - type: object
+          required: [service_name, status, consecutive_failures, last_check_at, last_latency_ms, last_status_code, last_error_category, open_incident_id, p95_ms_24h, uptime_24h, checks_24h, sparkline]
+          properties:
+            service_name: { type: [string, "null"] }
+            status: { $ref: "#/components/schemas/MonitorStatus" }
+            consecutive_failures: { type: integer }
+            last_check_at: { type: [string, "null"], format: date-time }
+            last_latency_ms: { type: [integer, "null"] }
+            last_status_code: { type: [integer, "null"] }
+            last_error_category: { type: [string, "null"] }
+            open_incident_id: { type: [string, "null"] }
+            p95_ms_24h: { type: [number, "null"] }
+            uptime_24h: { type: [number, "null"] }
+            checks_24h: { type: integer }
+            sparkline: { type: array, items: { $ref: "#/components/schemas/SparkCell" } }
+    MonitorPage:
+      type: object
+      required: [items, total, page, page_size]
+      properties:
+        items: { type: array, items: { $ref: "#/components/schemas/MonitorListItem" } }
+        total: { type: integer }
+        page: { type: integer }
+        page_size: { type: integer }
+    MonitorState:
+      type: object
+      required: [status, status_changed_at, last_check_at, last_run_id, last_outcome, last_latency_ms, last_status_code, last_error_category, open_incident_id]
+      properties:
+        status: { type: string, enum: [unknown, up, degraded, down] }
+        status_changed_at: { type: [string, "null"], format: date-time }
+        last_check_at: { type: [string, "null"], format: date-time }
+        last_run_id: { type: [string, "null"] }
+        last_outcome: { type: [string, "null"] }
+        last_latency_ms: { type: [integer, "null"] }
+        last_status_code: { type: [integer, "null"] }
+        last_error_category: { type: [string, "null"] }
+        open_incident_id: { type: [string, "null"] }
+    RegionState:
+      type: object
+      required: [region, status, consecutive_failures, consecutive_successes, last_scheduled_at, last_checked_at]
+      properties:
+        region: { type: string }
+        status: { type: string }
+        consecutive_failures: { type: integer }
+        consecutive_successes: { type: integer }
+        last_scheduled_at: { type: [string, "null"], format: date-time }
+        last_checked_at: { type: [string, "null"], format: date-time }
+    MonitorDetail:
+      type: object
+      required: [monitor, state, regions, status]
+      properties:
+        monitor: { $ref: "#/components/schemas/Monitor" }
+        state: { $ref: "#/components/schemas/MonitorState" }
+        regions: { type: array, items: { $ref: "#/components/schemas/RegionState" } }
+        status: { $ref: "#/components/schemas/MonitorStatus" }
+    Run:
+      type: object
+      required: [id, workspace_id, monitor_id, region, trigger, scheduled_at, status, attempts, max_attempts]
+      properties:
+        id: { type: string }
+        workspace_id: { type: string }
+        monitor_id: { type: string }
+        region: { type: string }
+        trigger: { type: string, enum: [schedule, manual, seed] }
+        scheduled_at: { type: string, format: date-time }
+        status: { type: string, enum: [queued, running, completed, failed, abandoned] }
+        attempts: { type: integer }
+        max_attempts: { type: integer }
+        claimed_by: { type: [string, "null"] }
+        lease_expires_at: { type: [string, "null"], format: date-time }
+        enqueued_at: { type: [string, "null"], format: date-time }
+        started_at: { type: [string, "null"], format: date-time }
+        finished_at: { type: [string, "null"], format: date-time }
+        last_error: { type: [string, "null"] }
+    Timing:
+      type: object
+      properties:
+        dns_ms: { type: integer }
+        connect_ms: { type: integer }
+        tls_ms: { type: integer }
+        wait_ms: { type: integer }
+        transfer_ms: { type: integer }
+        total_ms: { type: integer }
+        redirects: { type: integer }
+    CheckResult:
+      type: object
+      required: [run_id, monitor_id, region, trigger, scheduled_at, checked_at, latency_ms, outcome, status_code, error_category, error_detail, timing, response_bytes, body_truncated, applied, synthetic, worker_id]
+      properties:
+        run_id: { type: string }
+        monitor_id: { type: string }
+        region: { type: string }
+        trigger: { type: string, enum: [schedule, manual, seed] }
+        scheduled_at: { type: string, format: date-time }
+        checked_at: { type: string, format: date-time }
+        latency_ms: { type: [integer, "null"] }
+        outcome: { type: string, enum: [up, degraded, down] }
+        status_code: { type: [integer, "null"] }
+        error_category: { type: [string, "null"] }
+        error_detail: { type: [string, "null"] }
+        timing: { oneOf: [{ $ref: "#/components/schemas/Timing" }, { type: "null" }] }
+        response_bytes: { type: [integer, "null"] }
+        body_truncated: { type: boolean }
+        applied: { type: boolean }
+        synthetic: { type: boolean }
+        worker_id: { type: [string, "null"] }
+    Window:
+      type: object
+      required: [name, bucket_seconds, from, to]
+      properties:
+        name: { type: string, enum: ["1h", "24h", "7d"] }
+        bucket_seconds: { type: integer }
+        from: { type: string, format: date-time }
+        to: { type: string, format: date-time }
+    Summary:
+      type: object
+      required: [checks, synthetic_checks, up, degraded, down, availability, p50_ms, p95_ms, p99_ms, latency_samples, latest_check_at, error_categories]
+      properties:
+        checks: { type: integer }
+        synthetic_checks: { type: integer }
+        up: { type: integer }
+        degraded: { type: integer }
+        down: { type: integer }
+        availability: { type: [number, "null"], description: Percent of eligible checks not down; null when there were none }
+        p50_ms: { type: [number, "null"] }
+        p95_ms: { type: [number, "null"] }
+        p99_ms: { type: [number, "null"] }
+        latency_samples: { type: integer }
+        latest_check_at: { type: [string, "null"], format: date-time }
+        error_categories: { type: [object, "null"], additionalProperties: { type: integer } }
+    SeriesPoint:
+      type: object
+      required: [start, p50_ms, p95_ms, checks, good, degraded, down]
+      properties:
+        start: { type: string, format: date-time }
+        p50_ms: { type: [number, "null"] }
+        p95_ms: { type: [number, "null"] }
+        checks: { type: integer }
+        good: { type: integer }
+        degraded: { type: integer }
+        down: { type: integer }
+    IncidentBand:
+      type: object
+      required: [id, number, title, severity, status, monitor_id, service_id, opened_at, resolved_at]
+      properties:
+        id: { type: string }
+        number: { type: integer }
+        title: { type: string }
+        severity: { $ref: "#/components/schemas/Severity" }
+        status: { type: string }
+        monitor_id: { type: [string, "null"] }
+        service_id: { type: [string, "null"] }
+        opened_at: { type: string, format: date-time }
+        resolved_at: { type: [string, "null"], format: date-time }
+    RegionStat:
+      type: object
+      required: [region, checks, availability, p95_ms]
+      properties:
+        region: { type: string }
+        checks: { type: integer }
+        availability: { type: [number, "null"] }
+        p95_ms: { type: [number, "null"] }
+    MonitorStats:
+      type: object
+      required: [window, summary, series, incidents, regions, expected_checks, previous, no_data_reason]
+      properties:
+        window: { $ref: "#/components/schemas/Window" }
+        summary: { $ref: "#/components/schemas/Summary" }
+        series: { type: array, items: { $ref: "#/components/schemas/SeriesPoint" } }
+        incidents: { type: array, items: { $ref: "#/components/schemas/IncidentBand" } }
+        regions: { type: array, items: { $ref: "#/components/schemas/RegionStat" } }
+        expected_checks: { type: integer }
+        previous: { $ref: "#/components/schemas/Summary" }
+        no_data_reason: { type: [string, "null"] }
+    IncidentStats:
+      type: object
+      required: [opened_in_window, resolved_in_window, active, unacknowledged, mean_duration_seconds, max_duration_seconds]
+      properties:
+        opened_in_window: { type: integer }
+        resolved_in_window: { type: integer }
+        active: { type: integer }
+        unacknowledged: { type: integer }
+        mean_duration_seconds: { type: [number, "null"] }
+        max_duration_seconds: { type: [number, "null"] }
+    MatrixCell:
+      type: object
+      required: [start, checks, down, degraded]
+      properties:
+        start: { type: string, format: date-time }
+        checks: { type: integer }
+        down: { type: integer }
+        degraded: { type: integer }
+    SLOStatus:
+      type: object
+      required: [availability_target, availability_window_days, availability_actual, availability_eligible, error_budget_remaining_pct, latency_threshold_ms, latency_target, latency_window_days, latency_actual, latency_eligible]
+      properties:
+        availability_target: { type: number }
+        availability_window_days: { type: integer }
+        availability_actual: { type: [number, "null"] }
+        availability_eligible: { type: integer }
+        error_budget_remaining_pct: { type: [number, "null"] }
+        latency_threshold_ms: { type: integer }
+        latency_target: { type: number }
+        latency_window_days: { type: integer }
+        latency_actual: { type: [number, "null"] }
+        latency_eligible: { type: integer }
+    ServiceHealth:
+      type: object
+      required: [service_id, name, slug, tier, status, monitor_count, monitors_down, availability, p95_ms, active_incident_id, cells]
+      properties:
+        service_id: { type: string }
+        name: { type: string }
+        slug: { type: string }
+        tier: { type: integer }
+        status: { $ref: "#/components/schemas/MonitorStatus" }
+        monitor_count: { type: integer }
+        monitors_down: { type: integer }
+        availability: { type: [number, "null"] }
+        p95_ms: { type: [number, "null"] }
+        active_incident_id: { type: [string, "null"] }
+        cells: { type: array, items: { $ref: "#/components/schemas/MatrixCell" } }
+        slo: { $ref: "#/components/schemas/SLOStatus" }
+    PipelineHealth:
+      type: object
+      required: [workers_alive, regions, scheduler_last_tick, stale]
+      properties:
+        workers_alive: { type: integer }
+        regions: { type: array, items: { type: string } }
+        scheduler_last_tick: { type: [string, "null"], format: date-time }
+        stale: { type: boolean }
+        stale_reason: { type: string }
+    WorkspaceEvent:
+      type: object
+      required: [id, workspace_id, at, kind, severity, summary]
+      properties:
+        id: { type: integer, description: 0 for ephemeral live events }
+        workspace_id: { type: string }
+        at: { type: string, format: date-time }
+        kind: { type: string }
+        severity: { type: string, enum: [info, positive, warning, critical] }
+        subject_type: { type: [string, "null"] }
+        subject_id: { type: [string, "null"] }
+        summary: { type: string }
+        data: { type: [object, "null"], additionalProperties: true }
+        ephemeral: { type: boolean }
+    Overview:
+      type: object
+      required: [window, generated_at, monitor_counts, incidents, active_incidents, summary, series, bands, services, events, expected_checks, pipeline, errors]
+      properties:
+        window: { $ref: "#/components/schemas/Window" }
+        generated_at: { type: string, format: date-time }
+        monitor_counts: { type: object, additionalProperties: { type: integer } }
+        incidents: { oneOf: [{ $ref: "#/components/schemas/IncidentStats" }, { type: "null" }] }
+        active_incidents: { type: array, items: { $ref: "#/components/schemas/Incident" } }
+        summary: { oneOf: [{ $ref: "#/components/schemas/Summary" }, { type: "null" }] }
+        series: { type: array, items: { $ref: "#/components/schemas/SeriesPoint" } }
+        bands: { type: array, items: { $ref: "#/components/schemas/IncidentBand" } }
+        services: { type: array, items: { $ref: "#/components/schemas/ServiceHealth" } }
+        events: { type: array, items: { $ref: "#/components/schemas/WorkspaceEvent" } }
+        expected_checks: { type: [integer, "null"] }
+        pipeline: { oneOf: [{ $ref: "#/components/schemas/PipelineHealth" }, { type: "null" }] }
+        errors: { type: object, additionalProperties: { type: string } }
+    Incident:
+      type: object
+      required: [id, workspace_id, number, monitor_id, monitor_name, service_id, service_name, title, severity, status, recovery_state, opened_at, first_failure_at, last_failure_at, failure_count, trigger_run_id, acknowledged_at, acknowledged_by, assignee_user_id, assignee_name, resolved_at, resolved_by, resolution, synthetic, duration_seconds]
+      properties:
+        id: { type: string }
+        workspace_id: { type: string }
+        number: { type: integer }
+        monitor_id: { type: [string, "null"] }
+        monitor_name: { type: [string, "null"] }
+        service_id: { type: [string, "null"] }
+        service_name: { type: [string, "null"] }
+        title: { type: string }
+        severity: { $ref: "#/components/schemas/Severity" }
+        status: { type: string, enum: [open, acknowledged, resolved] }
+        recovery_state: { type: string, enum: [failing, recovering, recovered] }
+        opened_at: { type: string, format: date-time }
+        first_failure_at: { type: [string, "null"], format: date-time }
+        last_failure_at: { type: [string, "null"], format: date-time }
+        failure_count: { type: integer }
+        trigger_run_id: { type: [string, "null"] }
+        acknowledged_at: { type: [string, "null"], format: date-time }
+        acknowledged_by: { type: [string, "null"] }
+        assignee_user_id: { type: [string, "null"] }
+        assignee_name: { type: [string, "null"] }
+        resolved_at: { type: [string, "null"], format: date-time }
+        resolved_by: { type: [string, "null"] }
+        resolution: { type: [string, "null"], enum: [auto, manual, null] }
+        synthetic: { type: boolean }
+        duration_seconds: { type: integer }
+    IncidentPage:
+      type: object
+      required: [items, total, page, page_size]
+      properties:
+        items: { type: array, items: { $ref: "#/components/schemas/Incident" } }
+        total: { type: integer }
+        page: { type: integer }
+        page_size: { type: integer }
+    IncidentEvent:
+      type: object
+      required: [id, incident_id, at, actor_type, actor_user_id, actor_name, type, visibility, body, data, check_run_id]
+      properties:
+        id: { type: integer }
+        incident_id: { type: string }
+        at: { type: string, format: date-time }
+        actor_type: { type: string, enum: [system, user] }
+        actor_user_id: { type: [string, "null"] }
+        actor_name: { type: [string, "null"] }
+        type: { type: string, enum: [opened, check_failed, recovery_detected, acknowledged, assigned, note, severity_changed, resolved, notification_sent, notification_suppressed, status_update_published] }
+        visibility: { type: string, enum: [internal, public] }
+        body: { type: string }
+        data: { type: [object, "null"], additionalProperties: true }
+        check_run_id: { type: [string, "null"] }
+    Notification:
+      type: object
+      required: [id, rule_id, rule_name, channel_id, channel_name, channel_type, incident_id, incident_number, event_type, dedupe_key, status, suppressed_reason, attempts, max_attempts, next_attempt_at, delivered_via, subject, body, payload, last_error, created_at, sent_at]
+      properties:
+        id: { type: string }
+        rule_id: { type: [string, "null"] }
+        rule_name: { type: [string, "null"] }
+        channel_id: { type: [string, "null"] }
+        channel_name: { type: [string, "null"] }
+        channel_type: { type: [string, "null"] }
+        incident_id: { type: [string, "null"] }
+        incident_number: { type: [integer, "null"] }
+        event_type: { type: string }
+        dedupe_key: { type: string }
+        status: { type: string, enum: [pending, sent, failed, suppressed, dead] }
+        suppressed_reason: { type: [string, "null"] }
+        attempts: { type: integer }
+        max_attempts: { type: integer }
+        next_attempt_at: { type: string, format: date-time }
+        delivered_via: { type: [string, "null"] }
+        subject: { type: string }
+        body: { type: string }
+        payload: { type: [object, "null"], additionalProperties: true }
+        last_error: { type: [string, "null"] }
+        created_at: { type: string, format: date-time }
+        sent_at: { type: [string, "null"], format: date-time }
+    IncidentDetail:
+      type: object
+      required: [incident, events, checks, notifications, monitor]
+      properties:
+        incident: { $ref: "#/components/schemas/Incident" }
+        events: { type: array, items: { $ref: "#/components/schemas/IncidentEvent" } }
+        checks: { type: array, items: { $ref: "#/components/schemas/CheckResult" } }
+        notifications: { type: array, items: { $ref: "#/components/schemas/Notification" } }
+        monitor: { oneOf: [{ $ref: "#/components/schemas/MonitorDetail" }, { type: "null" }] }
+    ResolveResult:
+      type: object
+      required: [during_ongoing_failure, failure_threshold]
+      properties:
+        during_ongoing_failure: { type: boolean }
+        failure_threshold: { type: integer }
+    Evidence:
+      type: object
+      required: [kind, id, label]
+      properties:
+        kind: { type: string, enum: [check, incident_event, incident, audit] }
+        id: { type: string }
+        label: { type: string }
+        at: { type: string, format: date-time, description: "Time of the cited record (UTC). Labels never embed a time." }
+    IncidentSummary:
+      type: object
+      required: [generator, generated_at, overview, facts, hypotheses, caveats]
+      properties:
+        generator: { type: string }
+        generated_at: { type: string, format: date-time }
+        overview: { type: string }
+        facts: { type: array, items: { type: object, required: [label, value], properties: { label: { type: string }, value: { type: string }, at: { type: string, format: date-time } } } }
+        hypotheses:
+          type: array
+          items:
+            type: object
+            required: [statement, support, evidence]
+            properties:
+              statement: { type: string }
+              support: { type: string, enum: [strong, moderate, weak] }
+              evidence: { type: array, items: { $ref: "#/components/schemas/Evidence" } }
+        caveats: { type: array, items: { type: string } }
+    StatusPage:
+      type: object
+      required: [id, workspace_id, slug, title, intro, published_title, published_intro, published_at, published_by, draft_updated_at, has_unpublished_changes]
+      properties:
+        id: { type: string }
+        workspace_id: { type: string }
+        slug: { type: string }
+        title: { type: string }
+        intro: { type: string }
+        published_title: { type: [string, "null"] }
+        published_intro: { type: [string, "null"] }
+        published_at: { type: [string, "null"], format: date-time }
+        published_by: { type: [string, "null"] }
+        draft_updated_at: { type: string, format: date-time }
+        has_unpublished_changes: { type: boolean }
+    PublicComponentConfig:
+      type: object
+      required: [id, service_id, service_name, display_name, description, position, draft_included, published, published_display_name, published_description, published_position]
+      properties:
+        id: { type: string }
+        service_id: { type: string }
+        service_name: { type: string }
+        display_name: { type: string }
+        description: { type: string }
+        position: { type: integer }
+        draft_included: { type: boolean }
+        published: { type: boolean }
+        published_display_name: { type: [string, "null"] }
+        published_description: { type: [string, "null"] }
+        published_position: { type: [integer, "null"] }
+    StatusUpdate:
+      type: object
+      required: [id, status_incident_id, status, body, state, created_at, published_at]
+      properties:
+        id: { type: string }
+        status_incident_id: { type: string }
+        status: { $ref: "#/components/schemas/PublicStatus" }
+        body: { type: string }
+        state: { type: string, enum: [draft, published] }
+        created_by: { type: [string, "null"], description: User id }
+        created_at: { type: string, format: date-time }
+        published_at: { type: [string, "null"], format: date-time }
+        published_by: { type: [string, "null"], description: User id }
+    StatusIncident:
+      type: object
+      required: [id, status_page_id, incident_id, title, impact, component_ids, current_status, created_at, first_published_at, resolved_at, updates]
+      properties:
+        id: { type: string }
+        status_page_id: { type: string }
+        incident_id: { type: [string, "null"] }
+        title: { type: string }
+        impact: { type: string, enum: [none, minor, major, critical] }
+        component_ids: { type: array, items: { type: string } }
+        current_status: { $ref: "#/components/schemas/PublicStatus" }
+        created_at: { type: string, format: date-time }
+        first_published_at: { type: [string, "null"], format: date-time }
+        resolved_at: { type: [string, "null"], format: date-time }
+        updates: { type: array, items: { $ref: "#/components/schemas/StatusUpdate" } }
+    StatusPageDetail:
+      type: object
+      required: [page, components, incidents]
+      properties:
+        page: { $ref: "#/components/schemas/StatusPage" }
+        components: { type: array, items: { $ref: "#/components/schemas/PublicComponentConfig" } }
+        incidents: { type: array, items: { $ref: "#/components/schemas/StatusIncident" } }
+    StatusPageDraft:
+      type: object
+      additionalProperties: false
+      properties:
+        title: { type: string, maxLength: 80 }
+        intro: { type: string, maxLength: 500 }
+        components:
+          type: array
+          items:
+            type: object
+            required: [service_id, included, display_name, position]
+            properties:
+              service_id: { type: string, format: uuid }
+              included: { type: boolean }
+              display_name: { type: string, maxLength: 80 }
+              description: { type: string, maxLength: 200 }
+              position: { type: integer }
+    StatusIncidentInput:
+      type: object
+      required: [title, impact, body]
+      additionalProperties: false
+      properties:
+        title: { type: string, maxLength: 120 }
+        impact: { type: string, enum: [none, minor, major, critical] }
+        component_ids: { type: array, items: { type: string, format: uuid } }
+        incident_id: { type: [string, "null"], format: uuid }
+        status: { $ref: "#/components/schemas/PublicStatus" }
+        body: { type: string, maxLength: 2000 }
+    PublicDay:
+      type: object
+      required: [date, availability, has_incident]
+      properties:
+        date: { type: string, description: YYYY-MM-DD in the page's time zone }
+        availability: { type: [number, "null"] }
+        has_incident: { type: boolean }
+    PublicComponent:
+      type: object
+      required: [id, name, description, status, days]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        description: { type: string }
+        status: { type: string, enum: [operational, degraded_performance, partial_outage, major_outage, no_data] }
+        days: { type: array, items: { $ref: "#/components/schemas/PublicDay" } }
+    PublicUpdate:
+      type: object
+      required: [status, body, published_at]
+      properties:
+        status: { $ref: "#/components/schemas/PublicStatus" }
+        body: { type: string }
+        published_at: { type: [string, "null"], format: date-time }
+        draft: { type: boolean }
+    PublicIncident:
+      type: object
+      required: [id, title, impact, status, components, started_at, resolved_at, updates]
+      properties:
+        id: { type: string }
+        title: { type: string }
+        impact: { type: string }
+        status: { type: string }
+        components: { type: array, items: { type: string } }
+        started_at: { type: [string, "null"], format: date-time }
+        resolved_at: { type: [string, "null"], format: date-time }
+        updates: { type: array, items: { $ref: "#/components/schemas/PublicUpdate" } }
+    PublicPage:
+      type: object
+      required: [slug, title, intro, timezone, overall, published_at, generated_at, components, active_incidents, past_incidents]
+      properties:
+        slug: { type: string }
+        title: { type: string }
+        intro: { type: string }
+        timezone: { type: string }
+        overall: { type: string, enum: [operational, degraded_performance, partial_outage, major_outage, no_data] }
+        published_at: { type: [string, "null"], format: date-time }
+        generated_at: { type: string, format: date-time }
+        components: { type: array, items: { $ref: "#/components/schemas/PublicComponent" } }
+        active_incidents: { type: array, items: { $ref: "#/components/schemas/PublicIncident" } }
+        past_incidents: { type: array, items: { $ref: "#/components/schemas/PublicIncident" } }
+        preview: { type: boolean }
+    Channel:
+      type: object
+      required: [id, workspace_id, name, type, target_hint, delivery_mode, enabled, created_at]
+      properties:
+        id: { type: string }
+        workspace_id: { type: string }
+        name: { type: string }
+        type: { type: string, enum: [email, webhook, slack] }
+        target_hint: { type: string, description: Masked; the full address is never returned }
+        delivery_mode: { type: string, enum: [local_outbox, live] }
+        enabled: { type: boolean }
+        created_at: { type: string, format: date-time }
+    ChannelInput:
+      type: object
+      additionalProperties: false
+      properties:
+        name: { type: string }
+        type: { type: string, enum: [email, webhook, slack] }
+        address: { type: string, writeOnly: true }
+        delivery_mode: { type: string, enum: [local_outbox, live] }
+        enabled: { type: boolean }
+    AlertRule:
+      type: object
+      required: [id, workspace_id, name, enabled, channel_id, channel_name, service_id, min_severity, events, cooldown_seconds, created_at, updated_at]
+      properties:
+        id: { type: string }
+        workspace_id: { type: string }
+        name: { type: string }
+        enabled: { type: boolean }
+        channel_id: { type: string }
+        channel_name: { type: string }
+        service_id: { type: [string, "null"] }
+        min_severity: { $ref: "#/components/schemas/Severity" }
+        events: { type: array, items: { type: string, enum: [incident.opened, incident.acknowledged, incident.resolved] } }
+        cooldown_seconds: { type: integer }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    RuleInput:
+      type: object
+      additionalProperties: false
+      properties:
+        name: { type: string }
+        enabled: { type: boolean }
+        channel_id: { type: string, format: uuid }
+        service_id: { type: [string, "null"] }
+        min_severity: { $ref: "#/components/schemas/Severity" }
+        events: { type: array, items: { type: string } }
+        cooldown_seconds: { type: integer, minimum: 0, maximum: 86400 }
+    Alerting:
+      type: object
+      required: [rules, channels, live_delivery_enabled]
+      properties:
+        rules: { type: array, items: { $ref: "#/components/schemas/AlertRule" } }
+        channels: { type: array, items: { $ref: "#/components/schemas/Channel" } }
+        live_delivery_enabled: { type: boolean }
+    QueueStats:
+      type: object
+      required: [region, length, pending, consumers]
+      properties:
+        region: { type: string }
+        length: { type: integer }
+        pending: { type: integer }
+        consumers: { type: integer }
+    WorkerHeartbeat:
+      type: object
+      required: [worker_id, region, version, started_at, last_seen_at, inflight, concurrency, processed, duplicates_dropped, scheduler_last_tick, scheduler_lag_ms]
+      properties:
+        worker_id: { type: string }
+        region: { type: string }
+        version: { type: string }
+        started_at: { type: string, format: date-time }
+        last_seen_at: { type: string, format: date-time }
+        inflight: { type: integer }
+        concurrency: { type: integer }
+        processed: { type: integer }
+        duplicates_dropped: { type: integer }
+        scheduler_last_tick: { type: [string, "null"], format: date-time }
+        scheduler_lag_ms: { type: [integer, "null"] }
+    RunCounts:
+      type: object
+      required: [queued, running, failed_24h, abandoned_24h, completed_1h, oldest_queued_at, expired_leases, pending_notifications, dead_notifications_24h]
+      properties:
+        queued: { type: integer }
+        running: { type: integer }
+        failed_24h: { type: integer }
+        abandoned_24h: { type: integer }
+        completed_1h: { type: integer }
+        oldest_queued_at: { type: [string, "null"], format: date-time }
+        expired_leases: { type: integer }
+        pending_notifications: { type: integer }
+        dead_notifications_24h: { type: integer }
+    ProblemRun:
+      type: object
+      required: [id, monitor_id, monitor_name, region, trigger, status, attempts, scheduled_at, finished_at, last_error]
+      properties:
+        id: { type: string }
+        monitor_id: { type: string }
+        monitor_name: { type: string }
+        region: { type: string }
+        trigger: { type: string }
+        status: { type: string }
+        attempts: { type: integer }
+        scheduled_at: { type: string, format: date-time }
+        finished_at: { type: [string, "null"], format: date-time }
+        last_error: { type: [string, "null"] }
+    SystemStatus:
+      type: object
+      required: [generated_at, sse_clients, queues, errors]
+      properties:
+        generated_at: { type: string, format: date-time }
+        sse_clients: { type: integer }
+        queues: { type: array, items: { $ref: "#/components/schemas/QueueStats" } }
+        workers: { type: array, items: { $ref: "#/components/schemas/WorkerHeartbeat" } }
+        runs: { $ref: "#/components/schemas/RunCounts" }
+        problem_runs: { type: array, items: { $ref: "#/components/schemas/ProblemRun" } }
+        pipeline: { $ref: "#/components/schemas/PipelineHealth" }
+        errors: { type: object, additionalProperties: { type: string } }
+    DemoTarget:
+      type: object
+      required: [services, modes]
+      properties:
+        services:
+          type: array
+          items:
+            type: object
+            required: [service, mode, changed_at]
+            properties:
+              service: { type: string }
+              mode: { type: string }
+              changed_at: { type: string, format: date-time }
+        modes: { type: array, items: { type: string } }
