@@ -1,5 +1,7 @@
 # Sentinel
 
+[![ci](https://github.com/Omar-Azhari/sentinel/actions/workflows/ci.yml/badge.svg)](https://github.com/Omar-Azhari/sentinel/actions/workflows/ci.yml)
+
 Sentinel is a self-hosted uptime monitor and incident tracker for a small engineering team. It checks HTTP(S) endpoints from several regions and opens one incident when failures are confirmed. It notifies on-call through alert rules, and it keeps customers informed through a public status page that the team drafts and publishes deliberately.
 
 The repository contains a Go API, a Go worker (scheduler, check runner, notifier, retention), a React frontend, a controllable demo target, and the Docker Compose and CI setup that runs it all.
@@ -66,7 +68,7 @@ cp .env.example .env    # optional: every value has a local default
 docker compose up --build
 ```
 
-Open <http://localhost:8080>. The stack runs in demo mode with a seeded workspace of synthetic services, and the sign-in page lists the demo accounts. All of them use the password `sentinel-demo` unless you set `SEED_PASSWORD`.
+Open <http://localhost:8080>. CI runs the Playwright suite against this same stack. It runs in demo mode with a seeded workspace of synthetic services, and the sign-in page lists the demo accounts. All of them use the password `sentinel-demo` unless you set `SEED_PASSWORD`.
 
 | Account | Role | Workspace |
 |---|---|---|
