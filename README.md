@@ -162,3 +162,7 @@ Everything is configured through environment variables, documented in [.env.exam
 - There is no user invitation or password reset flow. Accounts come from the seed or the database.
 - The SSRF policy checks the dialled address on every connection, which covers DNS rebinding for checks. It does not apply to DNS resolution itself, so a monitored hostname can still be used to make the resolver issue lookups.
 - There are no Kubernetes manifests and no infrastructure-as-code; [docs/operations.md](docs/operations.md) describes a single-host deployment and what a cloud setup would need.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
