@@ -107,7 +107,7 @@ func run(cfg *config.Config, log *slog.Logger) error {
 		w := worker.New(id, region, cfg.WorkerConcurrency, cfg.LeaseGrace, pool, q, eng, chk, box, log, reg)
 		if sched != nil {
 			s := sched
-			w.SchedulerInfo = func() (time.Time, time.Duration) { return s.LastTick, s.LastLag }
+			w.SchedulerInfo = s.LastTick
 		}
 		start("worker:"+region, func(ctx context.Context) {
 			if err := w.Run(ctx); err != nil && ctx.Err() == nil {

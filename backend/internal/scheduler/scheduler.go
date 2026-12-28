@@ -7,6 +7,7 @@ package scheduler
 import (
 	"context"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -24,12 +25,23 @@ type Scheduler struct {
 	MaxBacklog int64
 	BatchSize  int
 
-	LastTick time.Time
-	LastLag  time.Duration
-
 	created, skipped, missed, backpressure, requeued, abandoned, expired, failed *metrics.Counter
 	lag                                                                          *metrics.Gauge
-	lastBackpressureLog                                                          time.Time
+
+	// mu guards the fields below: Tick may run concurrently with itself and
+	// with the heartbeat that reports LastTick.
+	mu                  sync.Mutex
+	lastTick            time.Time
+	lastLag             time.Duration
+	lastBackpressureLog time.Time
+}
+
+// LastTick returns when the most recent tick finished and how late the most
+// overdue monitor was at that tick.
+func (s *Scheduler) LastTick() (time.Time, time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lastTick, s.lastLag
 }
 
 func New(pool *pgxpool.Pool, q *queue.Queue, log *slog.Logger, reg *metrics.Registry, maxBacklog int64) *Scheduler {
@@ -71,9 +83,14 @@ func (s *Scheduler) Tick(ctx context.Context) (TickResult, error) {
 	if s.MaxBacklog > 0 && backlog > s.MaxBacklog {
 		res.Backpressure = true
 		s.backpressure.Inc()
-		if time.Since(s.lastBackpressureLog) > 30*time.Second {
-			s.Log.Warn("scheduler backpressure: backlog over limit, not scheduling", "backlog", backlog, "limit", s.MaxBacklog)
+		s.mu.Lock()
+		logIt := time.Since(s.lastBackpressureLog) > 30*time.Second
+		if logIt {
 			s.lastBackpressureLog = time.Now()
+		}
+		s.mu.Unlock()
+		if logIt {
+			s.Log.Warn("scheduler backpressure: backlog over limit, not scheduling", "backlog", backlog, "limit", s.MaxBacklog)
 		}
 		return res, nil
 	}
@@ -143,8 +160,10 @@ func (s *Scheduler) Tick(ctx context.Context) (TickResult, error) {
 	s.skipped.Add(float64(res.Skipped))
 	s.missed.Add(float64(res.Missed))
 	s.lag.Set(res.Lag.Seconds())
-	s.LastTick = time.Now()
-	s.LastLag = res.Lag
+	s.mu.Lock()
+	s.lastTick = time.Now()
+	s.lastLag = res.Lag
+	s.mu.Unlock()
 
 	var enqueued []string
 	for _, r := range created {
